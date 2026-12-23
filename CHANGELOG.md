@@ -17,8 +17,10 @@
 - The server waits for the vault mount instead of crash-looping when an NFS or
   CIFS mountpoint is not ready at container start.
 - In-container auto-update now uses `npm ci`, verifies the downloaded version,
-  checks the cgroup memory headroom, keeps a `.prev` copy and rolls back if the
-  new build does not load.
+  checks the cgroup memory headroom, and starts the new build against an empty
+  vault before touching the installed one. The swap copies instead of renaming,
+  because renaming an image-layer directory fails with `EXDEV` on overlay2, and
+  any failure during it restores the previous install.
 - `HEALTHCHECK` added to the image.
 
 ### Security
@@ -58,6 +60,11 @@
 - A `run_local_command` call whose program exits non-zero, is killed, times out
   or cannot be started is returned with `isError: true`. The output is still
   included; clients no longer have to parse the text to learn it failed.
+- Dependencies with published advisories updated (#3 and the updater fix):
+  `@modelcontextprotocol/sdk`, `sharp`, `zod` (GHSA-mrhx-c7xc-m3w5), `hono`,
+  `@hono/node-server`, `fast-uri` and `ip-address`.
+- The image applies Debian security updates at build time and ships a newer npm
+  (#3). This needs an image rebuild; the in-container updater cannot deliver it.
 - CI runs the suite on Linux and Windows; the `0600` config-file assertion is
   skipped on Windows because the mode is a no-op there.
 
@@ -85,5 +92,5 @@
   Desktop) work again.
 
 ### Tooling
-- Vitest suite added (policy, frontmatter, path containment, config).
+- Vitest suite added (policy, frontmatter, path containment, config, updater).
 - GitHub Actions CI added for Linux and Windows on Node 20 and 22.
