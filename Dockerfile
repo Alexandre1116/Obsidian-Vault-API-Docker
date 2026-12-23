@@ -1,5 +1,10 @@
 FROM node:20-slim
 
+# Pull in Debian security fixes and a newer npm than the base image bundles.
+# npm stays because the auto-updater runs `npm ci` inside the container.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/* \
+    && npm install -g npm@11.21.3
+
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
