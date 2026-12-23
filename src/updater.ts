@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import * as os from "node:os";
 import * as crypto from "node:crypto";
+import * as net from "node:net";
 import { spawn } from "node:child_process";
 
 const GITHUB_OWNER = "Alexandre1116";
@@ -10,6 +11,7 @@ const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_R
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const STARTUP_CHECK_DELAY_MS = 30 * 1000;
 const COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
+const BOOT_TIMEOUT_MS = 60 * 1000;
 
 export interface UpdateStatus {
   currentVersion: string;
@@ -140,6 +142,138 @@ function sha256File(path: string): string {
   return hash.digest("hex");
 }
 
+/** Everything an update replaces under the app root. */
+const INSTALL_ENTRIES = ["dist", "node_modules", "package.json", "package-lock.json"];
+
+type SwapFs = Pick<typeof fs, "existsSync" | "cpSync" | "rmSync" | "renameSync">;
+
+/**
+ * Replace the live install with the staged one, or leave the live one as it was.
+ *
+ * A directory that comes from a Docker image layer cannot be renamed on
+ * overlay2 (EXDEV), so the live install is never renamed, only copied. All
+ * copying happens before the live files are touched: a full disk therefore
+ * fails while the install is still intact. Only `.next` and `.prev`, which are
+ * created here and so live in the writable layer, are renamed.
+ *
+ * Synchronous on purpose, so a SIGTERM handler cannot run halfway through.
+ */
+export function swapInstall(appRoot: string, stagedRoot: string, verify: () => void, io: SwapFs = fs): void {
+  const entries = INSTALL_ENTRIES.map(name => {
+    const live = nodePath.join(appRoot, name);
+    return { live, staged: nodePath.join(stagedRoot, name), next: `${live}.next`, prev: `${live}.prev`, existed: io.existsSync(live) };
+  });
+  const remove = (path: string) => io.rmSync(path, { recursive: true, force: true });
+  // verbatimSymlinks: otherwise node_modules/.bin links are rewritten to
+  // absolute paths into the staging directory, which is deleted afterwards.
+  const copy = (from: string, to: string) => io.cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+  const cleanUp = () => {
+    for (const { next, prev } of entries) {
+      for (const path of [next, prev]) {
+        try { remove(path); } catch { /* leftovers are removed by the next update */ }
+      }
+    }
+  };
+
+  try {
+    for (const { live, staged, next, prev, existed } of entries) {
+      remove(next);
+      remove(prev);
+      copy(staged, next);
+      if (existed) copy(live, prev);
+    }
+  } catch (error) {
+    cleanUp();
+    throw error;
+  }
+
+  const touched: typeof entries = [];
+  try {
+    for (const entry of entries) {
+      touched.push(entry);
+      remove(entry.live);
+      io.renameSync(entry.next, entry.live);
+    }
+    verify();
+  } catch (error) {
+    const failed: string[] = [];
+    for (const { live, prev, existed } of touched) {
+      try {
+        try { remove(live); } catch { /* the copy below overwrites what is left */ }
+        if (!existed) continue;
+        try { io.renameSync(prev, live); } catch { copy(prev, live); }
+      } catch {
+        failed.push(live);
+      }
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    // Keep the .prev copies when they are the only good ones left.
+    if (failed.length > 0) throw new Error(`${reason}; rollback failed for ${failed.join(", ")}, backups kept as *.prev`);
+    cleanUp();
+    throw error;
+  }
+  cleanUp();
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as net.AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * Start the staged build against an empty vault and wait for /health to report
+ * the expected version. Runs before the live install is touched.
+ */
+export async function assertBuildStarts(sourceDir: string, version: string, workDir: string, timeoutMs = BOOT_TIMEOUT_MS): Promise<void> {
+  const vault = nodePath.join(workDir, "boot-vault");
+  const data = nodePath.join(workDir, "boot-data");
+  fs.mkdirSync(vault, { recursive: true });
+  fs.mkdirSync(data, { recursive: true });
+  const port = await freePort();
+  const child = spawn(process.execPath, [nodePath.join("dist", "index.js")], {
+    cwd: sourceDir,
+    stdio: ["ignore", "ignore", "pipe"],
+    env: {
+      ...process.env,
+      VAULT_PATH: vault,
+      DATA_DIR: data,
+      VAULT_API_PORT: String(port),
+      VAULT_API_BIND: "127.0.0.1",
+      VAULT_API_KEY: crypto.randomBytes(24).toString("hex"),
+      VAULT_API_AUTO_UPDATE: "false",
+    },
+  });
+  let stderr = "";
+  let exited = false;
+  child.stderr.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-2000); });
+  const closed = new Promise<void>(resolve => {
+    child.once("error", error => { stderr += error.message; exited = true; resolve(); });
+    child.once("close", () => { exited = true; resolve(); });
+  });
+
+  try {
+    const deadline = Date.now() + timeoutMs;
+    while (!exited && Date.now() < deadline) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2_000) });
+        const body = await response.json() as { version?: string };
+        if (response.ok && body.version === version) return;
+      } catch { /* not listening yet */ }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw new Error(`New build did not start${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+  } finally {
+    if (!exited) child.kill("SIGKILL");
+    await closed;
+  }
+}
+
 export class UpdateManager {
   private status: UpdateStatus;
   private interval: NodeJS.Timeout | null = null;
@@ -256,52 +390,13 @@ export class UpdateManager {
       if (!fs.existsSync(nodePath.join(stagedDist, "index.js"))) throw new Error("Update build did not produce dist/index.js");
       await runCommand("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], sourceDir);
 
-      const liveDist = nodePath.join(appRoot, "dist");
-      const liveModules = nodePath.join(appRoot, "node_modules");
-      const liveManifest = nodePath.join(appRoot, "package.json");
-      const liveLockfile = nodePath.join(appRoot, "package-lock.json");
-      const prevDist = `${liveDist}.prev`;
-      const prevModules = `${liveModules}.prev`;
-      const prevManifest = `${liveManifest}.prev`;
-      const prevLockfile = `${liveLockfile}.prev`;
+      await assertBuildStarts(sourceDir, latest.version, tempDir);
 
-      const backup = (from: string, to: string) => { if (fs.existsSync(from)) fs.copyFileSync(from, to); };
-      const swapDir = (live: string, prev: string, staged: string) => {
-        if (fs.existsSync(prev)) fs.rmSync(prev, { recursive: true, force: true });
-        if (fs.existsSync(live)) fs.renameSync(live, prev);
-        if (fs.existsSync(staged)) fs.cpSync(staged, live, { recursive: true });
-      };
-      const restore = (prev: string, live: string) => {
-        if (!fs.existsSync(prev)) return;
-        if (fs.existsSync(live)) fs.rmSync(live, { recursive: true, force: true });
-        fs.renameSync(prev, live);
-      };
-      const dropBackup = (prev: string) => { if (fs.existsSync(prev)) fs.rmSync(prev, { recursive: true, force: true }); };
-
-      backup(liveManifest, prevManifest);
-      backup(liveLockfile, prevLockfile);
-      swapDir(liveDist, prevDist, stagedDist);
-      swapDir(liveModules, prevModules, nodePath.join(sourceDir, "node_modules"));
-      fs.copyFileSync(nodePath.join(sourceDir, "package.json"), liveManifest);
-      fs.copyFileSync(nodePath.join(sourceDir, "package-lock.json"), liveLockfile);
-
-      // Smoke check before committing to the new build; roll everything back on
-      // failure so a bad update can never leave the server down.
-      try {
-        if (!fs.existsSync(nodePath.join(liveDist, "index.js"))) throw new Error("dist/index.js missing after swap");
-        if (!fs.existsSync(nodePath.join(liveModules, "sharp"))) throw new Error("sharp dependency missing after swap");
-        if (!fs.existsSync(nodePath.join(liveModules, "@modelcontextprotocol"))) throw new Error("MCP SDK missing after swap");
-      } catch (err) {
-        restore(prevDist, liveDist);
-        restore(prevModules, liveModules);
-        if (fs.existsSync(prevManifest)) fs.copyFileSync(prevManifest, liveManifest);
-        if (fs.existsSync(prevLockfile)) fs.copyFileSync(prevLockfile, liveLockfile);
-        dropBackup(prevDist); dropBackup(prevModules);
-        throw err;
-      }
-      dropBackup(prevDist); dropBackup(prevModules);
-      if (fs.existsSync(prevManifest)) fs.rmSync(prevManifest);
-      if (fs.existsSync(prevLockfile)) fs.rmSync(prevLockfile);
+      swapInstall(appRoot, sourceDir, () => {
+        for (const path of ["dist/index.js", "node_modules/sharp", "node_modules/@modelcontextprotocol"]) {
+          if (!fs.existsSync(nodePath.join(appRoot, path))) throw new Error(`${path} missing after swap`);
+        }
+      });
 
       this.status = {
         ...this.status,

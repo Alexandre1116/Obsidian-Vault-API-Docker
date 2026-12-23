@@ -116,7 +116,7 @@ These limits exist because vaults are often shared with course media and backups
 
 Environment variables are **initial defaults only**: once `/data/config.json` exists it wins, so a rotated API key is not overwritten by the compose file on the next restart.
 
-Automatic updates use the latest stable GitHub release, or the newest semantic-version tag when no release is available. The server downloads the source, builds it inside the container, replaces the compiled application, and exits so Docker can restart it. Keep `restart: unless-stopped` enabled for automatic restarts. The updater verifies the downloaded version matches the tag, refuses to build when the container has too little free memory, and rolls `dist/`, `node_modules/` and the manifest back if the new build does not load. In-container updates need `read_only: false`.
+Automatic updates use the latest stable GitHub release, or the newest semantic-version tag when no release is available. The server downloads the source, builds it inside the container, replaces the compiled application, and exits so Docker can restart it. Keep `restart: unless-stopped` enabled for automatic restarts. The updater verifies the downloaded version matches the tag, refuses to build when the container has too little free memory, starts the new build against an empty vault before touching the installed one, and restores `dist/`, `node_modules/` and the manifests if the swap fails. In-container updates need `read_only: false`; the shipped compose file is read-only, so update it with `git pull && docker compose up -d --build`. An in-container update does not change the image: Dockerfile fixes need a rebuild, and recreating the container returns to the version in the image.
 
 ## Connecting Your AI Client
 
@@ -202,7 +202,7 @@ volumes:
 curl http://localhost:2768/health
 ```
 
-Returns `{ "status": "ok", "version": "1.1.2" }` publicly. Authenticated requests also return `vault`, `port`, and `sessions`.
+Returns `{ "status": "ok", "version": "1.2.0" }` publicly. Authenticated requests also return `vault`, `port`, and `sessions`.
 
 ## Building from Source
 
